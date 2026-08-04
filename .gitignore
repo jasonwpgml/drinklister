@@ -5,3 +5,5 @@ __pycache__/
 *.log
 menu_aliases.json
 .DS_Store
+.env
+.venv
