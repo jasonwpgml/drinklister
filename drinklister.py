@@ -70,8 +70,8 @@ MENU_ALIASES: dict[str, list[str]] = {}
 
 def load_menu_aliases(path: Path | None = None) -> dict[str, list[str]]:
     config_path = path or CONFIG_PATH
-    if config_path.exists():
-        try:
+    try:
+        if config_path.exists():
             with config_path.open("r", encoding="utf-8-sig") as handle:
                 raw_data = json.load(handle)
             if isinstance(raw_data, dict):
@@ -87,8 +87,8 @@ def load_menu_aliases(path: Path | None = None) -> dict[str, list[str]]:
                         normalized[str(canonical).strip()] = cleaned_aliases
                 if normalized:
                     return normalized
-        except (ValueError, OSError, RecursionError):
-            pass
+    except (ValueError, OSError, RecursionError):
+        pass
 
     return {
         canonical: [alias for alias in aliases if alias]
@@ -329,8 +329,8 @@ COUNT = rf"(?:{NUMBER}|{'|'.join(KOREAN_NUMBERS)})"
 UNIT = r"(?:잔|개|병|컵)"
 DRINK_COUNT = rf"({COUNT})\s*{UNIT}"
 LABELED_COUNT = rf"(?:수량|qty)\s*[:=]?\s*({NUMBER})(?:\s*{UNIT})?"
-SHOT_COUNT = r"샷\s*(\d+)\s*(?:개|번)?\s*추가"
-PARTIAL_SHOT = r"(?:하나는|(?<!\d)(?:한|1)\s*잔(?:은|만))\s*샷\s*추가"
+SHOT_COUNT = rf"샷\s*({COUNT})\s*(?:개|번)?\s*추가"
+PARTIAL_SHOT = r"(?:하나는|(?<![\d.\-−])(?:한|1)\s*잔(?:은|만))\s*샷\s*추가"
 DECAF_NUMBER = (
     rf"(?:디카페인|decaf)\s*({NUMBER})(?!\s*(?:원|{UNIT})|,\d)"
     r"(?=$|[\s,;!.~]|주세요|부탁|해주세요)"
@@ -401,7 +401,7 @@ def extract_options(text: str, decaf_count: int = 0) -> str:
     match = re.search(SHOT_COUNT, text)
     if match:
         found = [item for item in found if item != "샷 추가"]
-        found.append(f"샷 {match.group(1)}개 추가")
+        found.append(f"샷 {count_value(match.group(1))}개 추가")
 
     # 중복 제거, 원래 순서 보존
     return ", ".join(dict.fromkeys(found))
@@ -543,7 +543,7 @@ def extract_orders(messages: list[Message]) -> list[Order]:
                 extra_decaf_count = extract_decaf_count(text)
                 extra_options = extract_options(text, extra_decaf_count)
                 invalid_count = re.search(
-                    rf"\d\s*{UNIT}|(?:수량|qty)\s*[:=]?\s*[-−.\d]",
+                    rf"\d\s*{UNIT}|(?:수량|qty)\s*[:=]?\s*[-−.\d]|{DECAF_NUMBER}",
                     remove_valid_counts(text), re.I,
                 )
                 copied_batch: list[Order] = []
