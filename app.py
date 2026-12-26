@@ -34,6 +34,8 @@ if "input_text" not in st.session_state:
     st.session_state.input_text = DEFAULT_SAMPLE
 if "orders" not in st.session_state:
     st.session_state.orders = []
+if "message_count" not in st.session_state:
+    st.session_state.message_count = 0
 if "summary" not in st.session_state:
     st.session_state.summary = "추출된 주문이 없습니다."
 if "menu_editor_rows" not in st.session_state:
@@ -44,16 +46,19 @@ if "menu_editor_rows" not in st.session_state:
     ]
 
 
+def clear_input() -> None:
+    st.session_state.input_text = ""
+    st.session_state.orders = []
+    st.session_state.message_count = 0
+    st.session_state.summary = "추출된 주문이 없습니다."
+
+
 def analyze_text(raw_text: str) -> tuple[int, list[Any]]:
     messages = parse_discord_text(raw_text)
-    if not messages:
-        st.session_state.orders = []
-        st.session_state.summary = "추출된 주문이 없습니다."
-        return 0, []
-
     orders = extract_orders(messages)
+    st.session_state.message_count = len(messages)
     st.session_state.orders = orders
-    st.session_state.summary = make_summary(orders)
+    st.session_state.summary = make_summary(orders) if orders else "추출된 주문이 없습니다."
     return len(messages), orders
 
 
@@ -112,21 +117,16 @@ st.caption("Discord 메시지를 붙여넣으면 주문자·메뉴·옵션을 �
 
 st.subheader("1. 입력")
 input_text = st.text_area(
-    "Discord 메시지", value=st.session_state.input_text, height=320
+    "Discord 메시지", key="input_text", height=320
 )
 
 button_cols = st.columns(2)
 with button_cols[0]:
     if st.button("주문 분석", use_container_width=True):
-        st.session_state.input_text = input_text
         analyze_text(input_text)
         st.success("주문 분석이 완료되었습니다.")
 with button_cols[1]:
-    if st.button("입력 지우기", use_container_width=True):
-        st.session_state.input_text = ""
-        st.session_state.orders = []
-        st.session_state.summary = "추출된 주문이 없습니다."
-        st.rerun()
+    st.button("입력 지우기", on_click=clear_input, use_container_width=True)
 
 st.divider()
 with st.expander("2. 메뉴 별칭 설정", expanded=False):
@@ -195,7 +195,7 @@ if st.session_state.orders:
     st.subheader("3. 결과")
     metric_cols = st.columns(4)
     with metric_cols[0]:
-        st.metric("분석된 메시지", len(parse_discord_text(st.session_state.input_text)))
+        st.metric("분석된 메시지", st.session_state.message_count)
     with metric_cols[1]:
         st.metric("주문 건수", len(st.session_state.orders))
     with metric_cols[2]:
@@ -214,6 +214,8 @@ if st.session_state.orders:
         mime="text/csv",
         use_container_width=True,
     )
+elif st.session_state.message_count:
+    st.info(st.session_state.summary)
 else:
     st.info("Discord 메시지를 붙여넣고 ‘주문 분석’을 눌러주세요.")
     st.code(DEFAULT_SAMPLE, language="text")

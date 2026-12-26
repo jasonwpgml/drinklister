@@ -87,7 +87,7 @@ def load_menu_aliases(path: Path | None = None) -> dict[str, list[str]]:
                         normalized[str(canonical).strip()] = cleaned_aliases
                 if normalized:
                     return normalized
-        except (ValueError, OSError):
+        except (ValueError, OSError, RecursionError):
             pass
 
     return {
@@ -105,7 +105,7 @@ def save_menu_aliases(
         handle.write("\n")
 
 
-def configure_menu_aliases_from_console() -> dict[str, list[str]]:
+def configure_menu_aliases_from_console() -> dict[str, list[str]] | None:
     print("메뉴와 별칭을 콘솔에서 수정합니다.")
     print("형식: 메뉴명=별칭1,별칭2")
     print("예: 아메리카노=아메리카노,따뜻한 아메리카노")
@@ -118,10 +118,10 @@ def configure_menu_aliases_from_console() -> dict[str, list[str]]:
             user_input = input("설정 입력 > ").strip()
         except KeyboardInterrupt:
             print("\n입력 취소: 현재 변경 사항은 저장되지 않았습니다.")
-            return menu_aliases
+            return None
         except EOFError:
             print("\n입력 종료: 기본 설정을 유지합니다.")
-            break
+            return None
 
         if not user_input:
             break
@@ -287,6 +287,11 @@ def parse_discord_text(text: str) -> list[Message]:
             if (
                 not re.match(r"^(?:https?|ftp)$", possible_user, re.I)
                 and not possible_user.isdigit()
+                and not (
+                    current_user
+                    and possible_user.lower() in {"수량", "qty"}
+                    and re.match(r"[-−.]?\d", match.group(2))
+                )
                 and not re.search(r"\s(?:수량|qty)$", possible_user, re.I)
             ):
                 flush()
@@ -326,6 +331,10 @@ DRINK_COUNT = rf"({COUNT})\s*{UNIT}"
 LABELED_COUNT = rf"(?:수량|qty)\s*[:=]?\s*({NUMBER})(?:\s*{UNIT})?"
 SHOT_COUNT = r"샷\s*(\d+)\s*(?:개|번)?\s*추가"
 PARTIAL_SHOT = r"(?:하나는|(?<!\d)(?:한|1)\s*잔(?:은|만))\s*샷\s*추가"
+DECAF_NUMBER = (
+    rf"(?:디카페인|decaf)\s*({NUMBER})(?!\s*(?:원|{UNIT})|,\d)"
+    r"(?=$|[\s,;!.~]|주세요|부탁|해주세요)"
+)
 
 
 def count_value(token: str) -> int:
@@ -335,8 +344,10 @@ def count_value(token: str) -> int:
 def extract_quantity(text: str, default: int = 1) -> int:
     text = re.sub(PARTIAL_SHOT, " ", text)
     text = re.sub(SHOT_COUNT, " ", text)
-    match = re.search(DRINK_COUNT, text) or re.search(LABELED_COUNT, text, re.I)
-    return max(1, count_value(match.group(1))) if match else default
+    match = re.search(LABELED_COUNT, text, re.I) or re.search(DRINK_COUNT, text)
+    if not match:
+        return default
+    return count_value(match.group(1)) or default
 
 
 def extract_size(text: str) -> str:
@@ -347,10 +358,11 @@ def extract_size(text: str) -> str:
 
 
 def extract_decaf_count(text: str) -> int:
+    text = re.sub(PARTIAL_SHOT, " ", text)
     marker = r"(?:디카페인|decaf)"
     match = re.search(rf"{marker}\s*{DRINK_COUNT}", text, re.I)
     if not match:
-        match = re.search(rf"{marker}\s*({NUMBER})(?!\s*원|,\d)", text, re.I)
+        match = re.search(DECAF_NUMBER, text, re.I)
     if not match:
         match = re.search(rf"{DRINK_COUNT}\s*{marker}", text, re.I)
     if match:
@@ -395,6 +407,15 @@ def extract_options(text: str, decaf_count: int = 0) -> str:
     return ", ".join(dict.fromkeys(found))
 
 
+def remove_valid_counts(text: str) -> str:
+    def replace(match: re.Match) -> str:
+        return " " if count_value(match.group(1)) else match.group()
+
+    for pattern in (DECAF_NUMBER, LABELED_COUNT, DRINK_COUNT):
+        text = re.sub(pattern, replace, text, flags=re.I)
+    return text
+
+
 def clean_note(segment: str, alias: str) -> str:
     """알아낸 요소를 지운 뒤 남는 텍스트를 확인용 비고로 보존합니다."""
     cleaned = re.sub(re.escape(alias), " ", segment, count=1, flags=re.I)
@@ -404,14 +425,13 @@ def clean_note(segment: str, alias: str) -> str:
 
     cleaned = re.sub(PARTIAL_SHOT, " ", cleaned)
     cleaned = re.sub(SHOT_COUNT, " ", cleaned)
-    cleaned = re.sub(LABELED_COUNT, " ", cleaned, flags=re.I)
-    cleaned = re.sub(DRINK_COUNT, " ", cleaned)
-    cleaned = re.sub(
-        r"(?:아이스|차갑게|(?<![a-z])(?:iced?|hot)(?![a-z])|핫|따뜻하게|뜨겁게)", " ", cleaned, flags=re.I
-    )
-
+    cleaned = remove_valid_counts(cleaned)
     for _, pattern in OPTION_PATTERNS:
         cleaned = re.sub(pattern, " ", cleaned, flags=re.I)
+
+    cleaned = re.sub(
+        r"(?:아이스|차갑게|(?<![a-z])(?:iced?|hot)(?![a-z])|핫|따뜻하게|따뜻한|뜨겁게)", " ", cleaned, flags=re.I
+    )
 
     cleaned = re.sub(
         r"(?:해주세요|주세요|주세용|부탁(?:해요|드립니다|드려요|합니다)?|으로|이랑|랑|하고|그리고|하나는|하난|하나만)",
@@ -452,14 +472,16 @@ def parse_order_segment(
 ) -> Order:
     modifiers = re.sub(re.escape(alias), " ", segment, count=1, flags=re.I)
     decaf_count = extract_decaf_count(modifiers)
+    quantity = extract_quantity(modifiers)
+    note = clean_note(segment, alias)
     return Order(
         user=user,
         menu=canonical,
         temperature=extract_temperature(segment, canonical),
         size=extract_size(modifiers),
-        quantity=extract_quantity(modifiers),
+        quantity=quantity,
         options=extract_options(modifiers, decaf_count),
-        note=clean_note(segment, alias),
+        note=segment if decaf_count > quantity else note,
         source=source,
         decaf_count=decaf_count,
     )
@@ -477,13 +499,17 @@ def extract_orders(messages: list[Message]) -> list[Order]:
 
         if mentions:
             current_batch: list[Order] = []
-            for index, (start, _end, alias, canonical) in enumerate(mentions):
+            for index, (start, end, alias, canonical) in enumerate(mentions):
                 next_start = (
                     segment_start_for_mention(text, mentions, index + 1)
                     if index + 1 < len(mentions) else len(text)
                 )
                 segment_start = segment_start_for_mention(text, mentions, index)
-                segment = text[segment_start:next_start].strip(" ,;/+·")
+                segment = (
+                    text[segment_start:start].lstrip(" ,;/+·")
+                    + alias
+                    + text[end:next_start].rstrip(" ,;/+·")
+                )
                 order = parse_order_segment(
                     message.user, segment, alias, canonical, message.text
                 )
@@ -516,6 +542,10 @@ def extract_orders(messages: list[Message]) -> list[Order]:
                 quantity_override = extract_quantity(text, default=-1)
                 extra_decaf_count = extract_decaf_count(text)
                 extra_options = extract_options(text, extra_decaf_count)
+                invalid_count = re.search(
+                    rf"\d\s*{UNIT}|(?:수량|qty)\s*[:=]?\s*[-−.\d]",
+                    remove_valid_counts(text), re.I,
+                )
                 copied_batch: list[Order] = []
 
                 for source_order in referenced_batch:
@@ -542,6 +572,10 @@ def extract_orders(messages: list[Message]) -> list[Order]:
                         source=message.text,
                         decaf_count=extra_decaf_count or inherited_decaf,
                     )
+                    if invalid_count or copied.decaf_count > quantity:
+                        copied.note = (
+                            f"{copied.note} / {text}" if is_unconfirmed_order(copied) else text
+                        )
                     orders.append(copied)
                     orders_by_user[message.user].append(copied)
                     copied_batch.append(copied)
@@ -555,6 +589,7 @@ def extract_orders(messages: list[Message]) -> list[Order]:
             reference
             or re.search(r"(?:잔|개|주문|주세요|부탁)", text)
             or re.search(DRINK_COUNT, text)
+            or re.search(LABELED_COUNT, text, re.I)
         ):
             unresolved = Order(
                 user=message.user,
@@ -968,6 +1003,14 @@ class OrderExtractorApp:
         if not path:
             return
 
+        try:
+            self._write_csv(path)
+        except (OSError, UnicodeError, csv.Error) as exc:
+            messagebox.showerror("CSV 저장 실패", str(exc))
+            return
+        self.status_var.set(f"CSV 저장 완료: {path}")
+
+    def _write_csv(self, path: str) -> None:
         # utf-8-sig는 Excel에서 한글이 깨지는 것을 막아줍니다.
         with open(path, "w", newline="", encoding="utf-8-sig") as csv_file:
             writer = csv.writer(csv_file)
@@ -999,16 +1042,18 @@ class OrderExtractorApp:
                     ]
                 )
 
-        self.status_var.set(f"CSV 저장 완료: {path}")
-
     def copy_summary(self) -> None:
         summary = self.summary_text.get("1.0", "end").strip()
         if not summary:
             messagebox.showinfo("복사할 내용 없음", "먼저 주문을 분석해 주세요.")
             return
-        self._root.clipboard_clear()
-        self._root.clipboard_append(summary)
-        self._root.update()
+        try:
+            self._root.clipboard_clear()
+            self._root.clipboard_append(summary)
+            self._root.update()
+        except tk.TclError as exc:
+            messagebox.showerror("요약 복사 실패", str(exc))
+            return
         self.status_var.set("집계 요약을 클립보드에 복사했습니다.")
 
 
@@ -1031,6 +1076,8 @@ def main() -> None:
     args = parse_args()
     if args.configure:
         updated_aliases = configure_menu_aliases_from_console()
+        if updated_aliases is None:
+            return
         reload_menu_aliases()
         print("설정 저장 완료")
         print("현재 메뉴/별칭:")
