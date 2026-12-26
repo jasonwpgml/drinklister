@@ -331,10 +331,12 @@ DRINK_COUNT = rf"({COUNT})\s*{UNIT}"
 LABELED_COUNT = rf"(?:수량|qty)\s*[:=]?\s*({NUMBER})(?:\s*{UNIT})?"
 SHOT_COUNT = rf"샷\s*({COUNT})\s*(?:개|번)?\s*추가"
 PARTIAL_SHOT = r"(?:하나는|(?<![\d.\-−])(?:한|1)\s*잔(?:은|만))\s*샷\s*추가"
-DECAF_NUMBER = (
-    rf"(?:디카페인|decaf)\s*({NUMBER})(?!\s*(?:원|{UNIT})|,\d)"
+DECAF_END = (
+    rf"(?!\s*(?:원|{UNIT})|,\d)"
     r"(?=$|[\s,;!.~]|주세요|부탁|해주세요)"
 )
+DECAF_NUMBER = rf"(?:디카페인|decaf)\s*({NUMBER}){DECAF_END}"
+DECAF_COUNT_TOKEN = rf"(?:디카페인|decaf)\s*[-−]?(?:\d*\.)?\d+{DECAF_END}"
 
 
 def count_value(token: str) -> int:
@@ -543,7 +545,7 @@ def extract_orders(messages: list[Message]) -> list[Order]:
                 extra_decaf_count = extract_decaf_count(text)
                 extra_options = extract_options(text, extra_decaf_count)
                 invalid_count = re.search(
-                    rf"\d\s*{UNIT}|(?:수량|qty)\s*[:=]?\s*[-−.\d]|{DECAF_NUMBER}",
+                    rf"\d\s*{UNIT}|(?:수량|qty)\s*[:=]?\s*[-−.\d]|{DECAF_COUNT_TOKEN}",
                     remove_valid_counts(text), re.I,
                 )
                 copied_batch: list[Order] = []
@@ -589,6 +591,7 @@ def extract_orders(messages: list[Message]) -> list[Order]:
             reference
             or re.search(r"(?:잔|개|주문|주세요|부탁)", text)
             or re.search(DRINK_COUNT, text)
+            or re.search(rf"\d\s*{UNIT}", text)
             or re.search(LABELED_COUNT, text, re.I)
         ):
             unresolved = Order(
