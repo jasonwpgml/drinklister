@@ -45,12 +45,12 @@ if "menu_editor_rows" not in st.session_state:
 
 
 def analyze_text(raw_text: str) -> tuple[int, list[Any]]:
-    if not raw_text.strip():
+    messages = parse_discord_text(raw_text)
+    if not messages:
         st.session_state.orders = []
         st.session_state.summary = "추출된 주문이 없습니다."
         return 0, []
 
-    messages = parse_discord_text(raw_text)
     orders = extract_orders(messages)
     st.session_state.orders = orders
     st.session_state.summary = make_summary(orders)

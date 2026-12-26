@@ -72,21 +72,22 @@ def load_menu_aliases(path: Path | None = None) -> dict[str, list[str]]:
     config_path = path or CONFIG_PATH
     if config_path.exists():
         try:
-            with config_path.open("r", encoding="utf-8") as handle:
+            with config_path.open("r", encoding="utf-8-sig") as handle:
                 raw_data = json.load(handle)
             if isinstance(raw_data, dict):
                 normalized: dict[str, list[str]] = {}
                 for canonical, aliases in raw_data.items():
-                    if not isinstance(aliases, list):
+                    if not canonical.strip() or not isinstance(aliases, list):
                         continue
                     cleaned_aliases = [
-                        str(alias).strip() for alias in aliases if str(alias).strip()
+                        alias.strip() for alias in aliases
+                        if isinstance(alias, str) and alias.strip()
                     ]
                     if cleaned_aliases:
                         normalized[str(canonical).strip()] = cleaned_aliases
                 if normalized:
                     return normalized
-        except (json.JSONDecodeError, OSError):
+        except (ValueError, OSError):
             pass
 
     return {
@@ -263,7 +264,7 @@ def parse_discord_text(text: str) -> list[Message]:
     )
 
     for raw_line in lines:
-        line = raw_line.strip()
+        line = raw_line.strip().lstrip("\ufeff").strip()
         if not line:
             continue
 
@@ -286,6 +287,7 @@ def parse_discord_text(text: str) -> list[Message]:
             if (
                 not re.match(r"^(?:https?|ftp)$", possible_user, re.I)
                 and not possible_user.isdigit()
+                and not re.search(r"\s(?:수량|qty)$", possible_user, re.I)
             ):
                 flush()
                 messages.append(Message(possible_user, match.group(2).strip()))
@@ -300,37 +302,41 @@ def parse_discord_text(text: str) -> list[Message]:
 def find_menu_mentions(text: str) -> list[tuple[int, int, str, str]]:
     candidates: list[tuple[int, int, str, str]] = []
     for alias, canonical in ALIAS_INDEX:
-        for match in re.finditer(re.escape(alias), text, re.I):
-            candidates.append((match.start(), match.end(), alias, canonical))
+        pattern = r"\s+".join(map(re.escape, alias.split()))
+        if not pattern:
+            continue
+        for match in re.finditer(pattern, text, re.I):
+            candidates.append((match.start(), match.end(), match.group(), canonical))
 
     # 같은 위치에서는 긴 별칭 우선. 서로 겹치는 짧은 별칭은 제거합니다.
     candidates.sort(key=lambda row: (row[0], -(row[1] - row[0])))
     selected: list[tuple[int, int, str, str]] = []
     for candidate in candidates:
         start, end, _, _ = candidate
-        overlaps = any(not (end <= s or start >= e) for s, e, _, _ in selected)
-        if not overlaps:
+        if not selected or start >= selected[-1][1]:
             selected.append(candidate)
     return sorted(selected, key=lambda row: row[0])
 
 
+# Keep malformed numbers intact for review, including decimal and signed values.
+NUMBER = r"(?<![\d.\-−])\d{1,18}(?!\d|\.\d)"
+COUNT = rf"(?:{NUMBER}|{'|'.join(KOREAN_NUMBERS)})"
+UNIT = r"(?:잔|개|병|컵)"
+DRINK_COUNT = rf"({COUNT})\s*{UNIT}"
+LABELED_COUNT = rf"(?:수량|qty)\s*[:=]?\s*({NUMBER})(?:\s*{UNIT})?"
+SHOT_COUNT = r"샷\s*(\d+)\s*(?:개|번)?\s*추가"
+PARTIAL_SHOT = r"(?:하나는|(?<!\d)(?:한|1)\s*잔(?:은|만))\s*샷\s*추가"
+
+
+def count_value(token: str) -> int:
+    return KOREAN_NUMBERS[token] if token in KOREAN_NUMBERS else int(token)
+
+
 def extract_quantity(text: str, default: int = 1) -> int:
-    match = re.search(r"(\d+)\s*(?:잔|개|병|컵)", text)
-    if match:
-        return max(1, int(match.group(1)))
-
-    match = re.search(
-        r"(한|하나|두|둘|세|셋|네|넷|다섯|여섯|일곱|여덟|아홉|열)\s*(?:잔|개|병|컵)",
-        text,
-    )
-    if match:
-        return KOREAN_NUMBERS[match.group(1)]
-
-    match = re.search(r"(?:수량|qty)\s*[:=]?\s*(\d+)", text, re.I)
-    if match:
-        return max(1, int(match.group(1)))
-
-    return default
+    text = re.sub(PARTIAL_SHOT, " ", text)
+    text = re.sub(SHOT_COUNT, " ", text)
+    match = re.search(DRINK_COUNT, text) or re.search(LABELED_COUNT, text, re.I)
+    return max(1, count_value(match.group(1))) if match else default
 
 
 def extract_size(text: str) -> str:
@@ -341,13 +347,14 @@ def extract_size(text: str) -> str:
 
 
 def extract_decaf_count(text: str) -> int:
-    match = re.search(r"디카페인\s*(\d+)\s*(?:잔|개|컵|병)?", text)
+    marker = r"(?:디카페인|decaf)"
+    match = re.search(rf"{marker}\s*{DRINK_COUNT}", text, re.I)
+    if not match:
+        match = re.search(rf"{marker}\s*({NUMBER})(?!\s*원|,\d)", text, re.I)
+    if not match:
+        match = re.search(rf"{DRINK_COUNT}\s*{marker}", text, re.I)
     if match:
-        return max(0, int(match.group(1)))
-
-    match = re.search(r"(\d+)\s*(?:잔|개|컵|병)\s*디카페인", text)
-    if match:
-        return max(0, int(match.group(1)))
+        return count_value(match.group(1))
 
     if re.search(r"(?:디카페인|decaf)", text, re.I):
         return 1
@@ -357,7 +364,7 @@ def extract_decaf_count(text: str) -> int:
 def extract_temperature(text: str, canonical_menu: str) -> str:
     if canonical_menu.startswith("아이스 ") or canonical_menu.endswith("아이스티"):
         return "ICE"
-    if re.search(r"(?:핫|따뜻|뜨겁|hot)", text, re.I):
+    if re.search(r"(?:핫|따뜻|뜨겁|(?<![a-z])hot(?![a-z]))", text, re.I):
         return "HOT"
     if re.search(r"(?:아이스|차갑게|iced|ice)", text, re.I):
         return "ICE"
@@ -368,7 +375,7 @@ def extract_options(text: str, decaf_count: int = 0) -> str:
     found: list[str] = []
 
     # 일부 수량에만 옵션이 적용되는 흔한 표현
-    if re.search(r"(?:하나는|한\s*잔은|1\s*잔은|한\s*잔만)\s*샷\s*추가", text):
+    if re.search(PARTIAL_SHOT, text):
         found.append("1잔만 샷 추가")
 
     for label, pattern in OPTION_PATTERNS:
@@ -379,7 +386,7 @@ def extract_options(text: str, decaf_count: int = 0) -> str:
                 continue
             found.append(label)
 
-    match = re.search(r"샷\s*(\d+)\s*(?:개|번)?\s*추가", text)
+    match = re.search(SHOT_COUNT, text)
     if match:
         found = [item for item in found if item != "샷 추가"]
         found.append(f"샷 {match.group(1)}개 추가")
@@ -395,25 +402,24 @@ def clean_note(segment: str, alias: str) -> str:
     for _, pattern in SIZE_PATTERNS:
         cleaned = re.sub(pattern, " ", cleaned, flags=re.I)
 
-    cleaned = re.sub(r"\d+\s*(?:잔|개|병|컵)", " ", cleaned)
+    cleaned = re.sub(PARTIAL_SHOT, " ", cleaned)
+    cleaned = re.sub(SHOT_COUNT, " ", cleaned)
+    cleaned = re.sub(LABELED_COUNT, " ", cleaned, flags=re.I)
+    cleaned = re.sub(DRINK_COUNT, " ", cleaned)
     cleaned = re.sub(
-        r"(?:한|하나|두|둘|세|셋|네|넷|다섯|여섯|일곱|여덟|아홉|열)\s*(?:잔|개|병|컵)",
-        " ",
-        cleaned,
-    )
-    cleaned = re.sub(
-        r"(?:아이스|차갑게|iced|ice|핫|따뜻하게|뜨겁게|hot)", " ", cleaned, flags=re.I
+        r"(?:아이스|차갑게|(?<![a-z])(?:iced?|hot)(?![a-z])|핫|따뜻하게|뜨겁게)", " ", cleaned, flags=re.I
     )
 
     for _, pattern in OPTION_PATTERNS:
         cleaned = re.sub(pattern, " ", cleaned, flags=re.I)
 
     cleaned = re.sub(
-        r"(?:주세요|주세용|부탁(?:해요|드립니다)?|으로|이랑|랑|하고|그리고|하나는|하난|하나만)",
+        r"(?:해주세요|주세요|주세용|부탁(?:해요|드립니다|드려요|합니다)?|으로|이랑|랑|하고|그리고|하나는|하난|하나만)",
         " ",
         cleaned,
     )
-    cleaned = re.sub(r"[\s,;/+·]+", " ", cleaned).strip(" .-")
+    cleaned = re.sub(r"[\s,;/+·]+", " ", cleaned).strip(" .")
+    cleaned = re.sub(r"^-(?!\d)|-$", "", cleaned).strip()
     return cleaned
 
 
@@ -428,7 +434,7 @@ def segment_start_for_mention(
     previous_end = mentions[index - 1][1]
     between = text[previous_end:start]
     separator_matches = list(
-        re.finditer(r"[,;/+·]|(?:그리고)|(?:하고)|(?:또는)|(?:및)", between)
+        re.finditer(r",(?!\d{3}\s*원)|[;/+·]|(?:그리고)|(?:하고)|(?:또는)|(?:및)", between)
     )
     if separator_matches:
         return previous_end + separator_matches[-1].end()
@@ -444,14 +450,15 @@ def parse_order_segment(
     canonical: str,
     source: str,
 ) -> Order:
-    decaf_count = extract_decaf_count(segment)
+    modifiers = re.sub(re.escape(alias), " ", segment, count=1, flags=re.I)
+    decaf_count = extract_decaf_count(modifiers)
     return Order(
         user=user,
         menu=canonical,
         temperature=extract_temperature(segment, canonical),
-        size=extract_size(segment),
-        quantity=extract_quantity(segment),
-        options=extract_options(segment, decaf_count),
+        size=extract_size(modifiers),
+        quantity=extract_quantity(modifiers),
+        options=extract_options(modifiers, decaf_count),
         note=clean_note(segment, alias),
         source=source,
         decaf_count=decaf_count,
@@ -472,7 +479,8 @@ def extract_orders(messages: list[Message]) -> list[Order]:
             current_batch: list[Order] = []
             for index, (start, _end, alias, canonical) in enumerate(mentions):
                 next_start = (
-                    mentions[index + 1][0] if index + 1 < len(mentions) else len(text)
+                    segment_start_for_mention(text, mentions, index + 1)
+                    if index + 1 < len(mentions) else len(text)
                 )
                 segment_start = segment_start_for_mention(text, mentions, index)
                 segment = text[segment_start:next_start].strip(" ,;/+·")
@@ -487,11 +495,12 @@ def extract_orders(messages: list[Message]) -> list[Order]:
             continue
 
         # "제이슨이랑 같은 거", "나도 위와 동일" 처리
-        if re.search(r"(?:같은\s*거|똑같|동일|위와\s*같|위랑\s*같)", text):
+        reference = re.search(r"(?:같은\s*거|똑같|동일|위와\s*같|위랑\s*같)", text)
+        if reference:
             referenced_batch: list[Order] | None = None
 
             # 본문에 과거 주문자 이름이 명시되어 있으면 그 사람의 마지막 주문을 우선합니다.
-            for past_user in reversed(list(orders_by_user.keys())):
+            for past_user in sorted(reversed(orders_by_user), key=len, reverse=True):
                 if (
                     past_user != message.user
                     and past_user in text
@@ -510,27 +519,28 @@ def extract_orders(messages: list[Message]) -> list[Order]:
                 copied_batch: list[Order] = []
 
                 for source_order in referenced_batch:
+                    quantity = quantity_override if quantity_override > 0 else source_order.quantity
+                    inherited_decaf = min(source_order.decaf_count, quantity)
                     options = ", ".join(
-                        item for item in [source_order.options, extra_options] if item
+                        dict.fromkeys(
+                            item for group in (source_order.options, extra_options)
+                            for item in group.split(", ") if item
+                        )
                     )
                     copied = Order(
                         user=message.user,
                         menu=source_order.menu,
                         temperature=source_order.temperature,
                         size=source_order.size,
-                        quantity=(
-                            quantity_override
-                            if quantity_override > 0
-                            else source_order.quantity
-                        ),
+                        quantity=quantity,
                         options=options,
-                        note="참조 주문",
-                        source=message.text,
-                        decaf_count=(
-                            extra_decaf_count
-                            if extra_decaf_count > 0
-                            else source_order.decaf_count
+                        note=(
+                            source_order.note
+                            if is_unconfirmed_order(source_order)
+                            else "참조 주문"
                         ),
+                        source=message.text,
+                        decaf_count=extra_decaf_count or inherited_decaf,
                     )
                     orders.append(copied)
                     orders_by_user[message.user].append(copied)
@@ -541,7 +551,11 @@ def extract_orders(messages: list[Message]) -> list[Order]:
                 continue
 
         # 메뉴를 찾지 못했지만 주문 가능성이 높은 문장은 버리지 않고 확인 대상으로 남깁니다.
-        if re.search(r"(?:잔|개|주문|주세요|부탁)", text):
+        if (
+            reference
+            or re.search(r"(?:잔|개|주문|주세요|부탁)", text)
+            or re.search(DRINK_COUNT, text)
+        ):
             unresolved = Order(
                 user=message.user,
                 menu="확인 필요",
@@ -590,11 +604,10 @@ def is_unconfirmed_order(order: Order) -> bool:
     if not note:
         return False
 
-    lowered = note.lower()
-    if any(marker.lower() in lowered for marker in polite_markers):
-        return False
+    for marker in sorted(polite_markers, key=len, reverse=True):
+        note = note.replace(marker, "")
+    return bool(note.strip(" .,!~。！"))
 
-    return True
 
 
 def make_summary(orders: list[Order]) -> str:
@@ -993,9 +1006,9 @@ class OrderExtractorApp:
         if not summary:
             messagebox.showinfo("복사할 내용 없음", "먼저 주문을 분석해 주세요.")
             return
-        self.clipboard_clear()
-        self.clipboard_append(summary)
-        self.update()
+        self._root.clipboard_clear()
+        self._root.clipboard_append(summary)
+        self._root.update()
         self.status_var.set("집계 요약을 클립보드에 복사했습니다.")
 
 
