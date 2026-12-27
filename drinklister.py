@@ -507,10 +507,13 @@ def extract_orders(messages: list[Message]) -> list[Order]:
                     if index + 1 < len(mentions) else len(text)
                 )
                 segment_start = segment_start_for_mention(text, mentions, index)
+                suffix = text[end:next_start]
+                if index + 1 < len(mentions):
+                    suffix = suffix.removesuffix("및")
                 segment = (
                     text[segment_start:start].lstrip(" ,;/+·")
                     + alias
-                    + text[end:next_start].rstrip(" ,;/+·")
+                    + suffix.rstrip(" ,;/+·")
                 )
                 order = parse_order_segment(
                     message.user, segment, alias, canonical, message.text
