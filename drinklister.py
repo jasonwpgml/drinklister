@@ -66,6 +66,7 @@ DEFAULT_MENU_ALIASES: dict[str, list[str]] = {
 
 CONFIG_PATH = Path(__file__).with_name("menu_aliases.json")
 MENU_ALIASES: dict[str, list[str]] = {}
+UNPAIRED_SURROGATE = re.compile(r"[\ud800-\udfff]")
 
 
 def load_menu_aliases(path: Path | None = None) -> dict[str, list[str]]:
@@ -77,11 +78,17 @@ def load_menu_aliases(path: Path | None = None) -> dict[str, list[str]]:
             if isinstance(raw_data, dict):
                 normalized: dict[str, list[str]] = {}
                 for canonical, aliases in raw_data.items():
-                    if not canonical.strip() or not isinstance(aliases, list):
+                    # JSON escapes can decode to lone surrogates that break UTF-8 export.
+                    if (
+                        not canonical.strip()
+                        or UNPAIRED_SURROGATE.search(canonical)
+                        or not isinstance(aliases, list)
+                    ):
                         continue
                     cleaned_aliases = [
                         alias.strip() for alias in aliases
                         if isinstance(alias, str) and alias.strip()
+                        and not UNPAIRED_SURROGATE.search(alias)
                     ]
                     if cleaned_aliases:
                         normalized[str(canonical).strip()] = cleaned_aliases
@@ -257,7 +264,7 @@ def parse_discord_text(text: str) -> list[Message]:
     # 제이슨 — 오후 3:20
     # 제이슨 - 2026. 7. 16. 오후 3:20
     discord_header = re.compile(
-        r"^\s*(.{1,50}?)\s*[—–-]\s*"
+        r"^\s*([^:]{1,50}?)\s*[—–-]\s*"
         r"(?:(?:오늘|어제)\s*)?"
         r"(?:(?:\d{4}[./-]\s*\d{1,2}[./-]\s*\d{1,2}[.]?\s*)?)"
         r"(?:(?:오전|오후)\s*)?\d{1,2}:\d{2}(?::\d{2})?.*$"
@@ -287,8 +294,9 @@ def parse_discord_text(text: str) -> list[Message]:
             if (
                 not re.match(r"^(?:https?|ftp)$", possible_user, re.I)
                 and not possible_user.isdigit()
+                and not re.fullmatch(r"(?:오전|오후)\s*\d{1,2}:\d{2}(?::\d{2})?", line)
                 and not (
-                    current_user
+                    (current_user or current_lines)
                     and possible_user.lower() in {"수량", "qty"}
                     and re.match(r"[-−.]?\d", match.group(2))
                 )
@@ -329,6 +337,7 @@ COUNT = rf"(?:{NUMBER}|{'|'.join(KOREAN_NUMBERS)})"
 UNIT = r"(?:잔|개|병|컵)"
 DRINK_COUNT = rf"({COUNT})\s*{UNIT}"
 LABELED_COUNT = rf"(?:수량|qty)\s*[:=]?\s*({NUMBER})(?:\s*{UNIT})?"
+LABELED_NUMBER_START = r"(?:수량|qty)\s*[:=]?\s*[-−]?\.?\d"
 SHOT_COUNT = rf"샷\s*({COUNT})\s*(?:개|번)?\s*추가"
 PARTIAL_SHOT = r"(?:하나는|(?<![\d.\-−])(?:한|1)\s*잔(?:은|만))\s*샷\s*추가"
 DECAF_END = (
@@ -548,8 +557,9 @@ def extract_orders(messages: list[Message]) -> list[Order]:
                 extra_decaf_count = extract_decaf_count(text)
                 extra_options = extract_options(text, extra_decaf_count)
                 invalid_count = re.search(
-                    rf"\d\s*{UNIT}|(?:수량|qty)\s*[:=]?\s*[-−.\d]|{DECAF_COUNT_TOKEN}",
-                    remove_valid_counts(text), re.I,
+                    rf"\d\s*{UNIT}|(?:수량|qty)\s*[:=]?\s*[-−.\d]|{DECAF_COUNT_TOKEN}"
+                    r"|샷\s*[-−.]?\d[\d.]*\s*(?:개|번)?\s*추가",
+                    remove_valid_counts(re.sub(SHOT_COUNT, " ", text)), re.I,
                 )
                 copied_batch: list[Order] = []
 
@@ -595,7 +605,7 @@ def extract_orders(messages: list[Message]) -> list[Order]:
             or re.search(r"(?:잔|개|주문|주세요|부탁)", text)
             or re.search(DRINK_COUNT, text)
             or re.search(rf"\d\s*{UNIT}", text)
-            or re.search(LABELED_COUNT, text, re.I)
+            or re.search(LABELED_NUMBER_START, text, re.I)
         ):
             unresolved = Order(
                 user=message.user,
@@ -668,8 +678,6 @@ def make_summary(orders: list[Order]) -> str:
             detail += f" [디카페인 {order.decaf_count}잔]"
         if order.options:
             detail += f" ({order.options})"
-        if order.note and order.note != "참조 주문":
-            detail += f" [확인: {order.note}]"
         grouped[key]["details"].append(detail)
 
     lines = ["[음료 주문 집계]", ""]

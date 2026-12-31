@@ -38,6 +38,8 @@ if "message_count" not in st.session_state:
     st.session_state.message_count = 0
 if "summary" not in st.session_state:
     st.session_state.summary = "추출된 주문이 없습니다."
+if "menu_editor_version" not in st.session_state:
+    st.session_state.menu_editor_version = 0
 if "menu_editor_rows" not in st.session_state:
     alias_data = load_menu_aliases()
     st.session_state.menu_editor_rows = [
@@ -137,13 +139,14 @@ with st.expander("2. 메뉴 별칭 설정", expanded=False):
         st.rerun()
 
     rows = st.session_state.menu_editor_rows
+    version = st.session_state.menu_editor_version
     for index, row in enumerate(rows):
         menu_col, alias_col = st.columns([1.2, 2.2])
         with menu_col:
             menu_name = st.text_input(
                 "메뉴",
                 value=row["menu"],
-                key=f"menu_input_{index}",
+                key=f"menu_input_{version}_{index}",
                 label_visibility="collapsed",
                 help="메뉴 이름을 수정하세요.",
             )
@@ -151,7 +154,7 @@ with st.expander("2. 메뉴 별칭 설정", expanded=False):
             alias_text = st.text_input(
                 "별칭",
                 value=row["aliases"],
-                key=f"alias_input_{index}",
+                key=f"alias_input_{version}_{index}",
                 label_visibility="collapsed",
                 help="여러 별칭은 쉼표로 구분하세요.",
             )
@@ -179,6 +182,9 @@ with st.expander("2. 메뉴 별칭 설정", expanded=False):
                 {"menu": menu, "aliases": ", ".join(aliases)}
                 for menu, aliases in load_menu_aliases().items()
             ]
+            # Removed rows can shift a different menu into an existing widget key.
+            if st.session_state.menu_editor_rows != rows:
+                st.session_state.menu_editor_version += 1
             st.success("메뉴 별칭 설정을 저장했습니다.")
         except Exception as exc:  # pragma: no cover - UI feedback path
             st.error(f"설정 저장 실패: {exc}")
