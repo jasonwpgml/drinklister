@@ -111,7 +111,8 @@ def build_csv_bytes(orders: list[Any]) -> bytes:
                 order.source,
             ]
         )
-    return output.getvalue().encode("utf-8-sig")
+    # 짝 없는 서로게이트가 섞여도 다운로드 전체가 실패하지 않게 합니다.
+    return output.getvalue().encode("utf-8-sig", errors="replace")
 
 
 st.title("DrinkLister")

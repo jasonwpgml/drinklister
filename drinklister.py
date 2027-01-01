@@ -15,8 +15,9 @@ import argparse
 import csv
 import json
 import re
+import sys
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 try:
@@ -107,9 +108,11 @@ def save_menu_aliases(
     menu_aliases: dict[str, list[str]], path: Path | None = None
 ) -> None:
     config_path = path or CONFIG_PATH
+    # 직렬화/인코딩 오류가 나면 기존 설정 파일을 비우기 전에 실패해야 합니다.
+    payload = json.dumps(menu_aliases, ensure_ascii=False, indent=2) + "\n"
+    payload.encode("utf-8")
     with config_path.open("w", encoding="utf-8") as handle:
-        json.dump(menu_aliases, handle, ensure_ascii=False, indent=2)
-        handle.write("\n")
+        handle.write(payload)
 
 
 def configure_menu_aliases_from_console() -> dict[str, list[str]] | None:
@@ -213,6 +216,8 @@ OPTION_PATTERNS: list[tuple[str, str]] = [
 class Message:
     user: str
     text: str
+    # text 안에서 줄바꿈이 공백으로 합쳐진 위치. 줄 경계를 주문 구분에 씁니다.
+    breaks: tuple[int, ...] = field(default=(), compare=False)
 
 
 @dataclass(slots=True)
@@ -249,14 +254,23 @@ def parse_discord_text(text: str) -> list[Message]:
 
     def flush() -> None:
         nonlocal current_user, current_lines
-        body = " ".join(line.strip() for line in current_lines if line.strip()).strip()
+        parts = [line.strip() for line in current_lines if line.strip()]
+        body = " ".join(parts)
         if body:
-            messages.append(Message(current_user or "알 수 없음", body))
+            breaks: list[int] = []
+            offset = 0
+            for part in parts[:-1]:
+                offset += len(part)
+                breaks.append(offset)
+                offset += 1
+            messages.append(
+                Message(current_user or "알 수 없음", body, tuple(breaks))
+            )
         current_user = None
         current_lines = []
 
     # [오후 3:20] 제이슨: 아아 2잔
-    bracket_colon = re.compile(r"^\s*\[[^\]]+\]\s*([^:]{1,50}):\s*(.+?)\s*$")
+    bracket_colon = re.compile(r"^\s*\[[^\]]+\]\s*([^:]{1,50}):\s*(.*?)\s*$")
 
     # 제이슨: 아아 2잔
     plain_colon = re.compile(r"^\s*([^:\n]{1,50}):\s*(.+?)\s*$")
@@ -277,8 +291,10 @@ def parse_discord_text(text: str) -> list[Message]:
 
         match = bracket_colon.match(line)
         if match:
+            # 뒤따르는 줄은 같은 사람의 여러 줄 메시지로 이어 붙입니다.
             flush()
-            messages.append(Message(match.group(1).strip(), match.group(2).strip()))
+            current_user = match.group(1).strip()
+            current_lines = [match.group(2)]
             continue
 
         match = discord_header.match(line)
@@ -303,7 +319,8 @@ def parse_discord_text(text: str) -> list[Message]:
                 and not re.search(r"\s(?:수량|qty)$", possible_user, re.I)
             ):
                 flush()
-                messages.append(Message(possible_user, match.group(2).strip()))
+                current_user = possible_user
+                current_lines = [match.group(2)]
                 continue
 
         current_lines.append(line)
@@ -339,7 +356,11 @@ DRINK_COUNT = rf"({COUNT})\s*{UNIT}"
 LABELED_COUNT = rf"(?:수량|qty)\s*[:=]?\s*({NUMBER})(?:\s*{UNIT})?"
 LABELED_NUMBER_START = r"(?:수량|qty)\s*[:=]?\s*[-−]?\.?\d"
 SHOT_COUNT = rf"샷\s*({COUNT})\s*(?:개|번)?\s*추가"
-PARTIAL_SHOT = r"(?:하나는|(?<![\d.\-−])(?:한|1)\s*잔(?:은|만))\s*샷\s*추가"
+PARTIAL_SHOT = (
+    r"(?:하나는|하난|하나만|(?<![\d.\-−])(?:한|1)\s*잔(?:은|만))\s*샷\s*추가"
+)
+HOT_WORDS = r"(?:핫|따뜻|따듯|뜨겁|뜨거운|(?<![a-z])hot(?![a-z]))"
+ICE_WORDS = r"(?:아이스|차갑게|(?<![a-z])iced?(?![a-z]))"
 DECAF_END = (
     rf"(?!\s*(?:원|{UNIT})|,\d)"
     r"(?=$|[\s,;!.~]|주세요|부탁|해주세요)"
@@ -384,10 +405,14 @@ def extract_decaf_count(text: str) -> int:
     return 0
 
 
+def is_always_iced(canonical_menu: str) -> bool:
+    return canonical_menu.startswith("아이스 ") or canonical_menu.endswith("아이스티")
+
+
 def extract_temperature(text: str, canonical_menu: str) -> str:
-    if canonical_menu.startswith("아이스 ") or canonical_menu.endswith("아이스티"):
+    if is_always_iced(canonical_menu):
         return "ICE"
-    if re.search(r"(?:핫|따뜻|뜨겁|(?<![a-z])hot(?![a-z]))", text, re.I):
+    if re.search(HOT_WORDS, text, re.I):
         return "HOT"
     if re.search(r"(?:아이스|차갑게|iced|ice)", text, re.I):
         return "ICE"
@@ -441,7 +466,11 @@ def clean_note(segment: str, alias: str) -> str:
         cleaned = re.sub(pattern, " ", cleaned, flags=re.I)
 
     cleaned = re.sub(
-        r"(?:아이스|차갑게|(?<![a-z])(?:iced?|hot)(?![a-z])|핫|따뜻하게|따뜻한|뜨겁게)", " ", cleaned, flags=re.I
+        r"(?:아이스|차갑게|(?<![a-z])(?:iced?|hot)(?![a-z])|핫"
+        r"|따[뜻듯](?:하게|한)|뜨겁게|뜨거운)",
+        " ",
+        cleaned,
+        flags=re.I,
     )
 
     cleaned = re.sub(
@@ -451,11 +480,16 @@ def clean_note(segment: str, alias: str) -> str:
     )
     cleaned = re.sub(r"[\s,;/+·]+", " ", cleaned).strip(" .")
     cleaned = re.sub(r"^-(?!\d)|-$", "", cleaned).strip()
+    # "라떼로", "아이스로"처럼 인식된 말 뒤에 홀로 남은 조사 "로"는 "으로"와 같이 버립니다.
+    cleaned = " ".join(token for token in cleaned.split(" ") if token != "로")
     return cleaned
 
 
 def segment_start_for_mention(
-    text: str, mentions: list[tuple[int, int, str, str]], index: int
+    text: str,
+    mentions: list[tuple[int, int, str, str]],
+    index: int,
+    breaks: tuple[int, ...] = (),
 ) -> int:
     """메뉴 앞의 ICE/HOT 같은 정보는 포함하되 이전 메뉴 내용은 섞지 않습니다."""
     start = mentions[index][0]
@@ -467,8 +501,13 @@ def segment_start_for_mention(
     separator_matches = list(
         re.finditer(r",(?!\d{3}\s*원)|[;/+·]|(?:그리고)|(?:하고)|(?:또는)|(?:및)", between)
     )
-    if separator_matches:
-        return previous_end + separator_matches[-1].end()
+    boundaries = [previous_end + match.end() for match in separator_matches[-1:]]
+    # 여러 줄 메시지의 줄바꿈도 구분자입니다. 메뉴 바로 앞줄 이후만 이 메뉴에 붙입니다.
+    boundaries.extend(
+        position + 1 for position in breaks if previous_end <= position < start
+    )
+    if boundaries:
+        return max(boundaries)
 
     # 구분자가 없다면 이전 주문의 수량/사이즈가 섞이지 않도록 메뉴 위치부터 시작합니다.
     return start
@@ -506,16 +545,20 @@ def extract_orders(messages: list[Message]) -> list[Order]:
 
     for message in messages:
         text = message.text.strip()
+        # 줄바꿈 위치는 다듬기 전 본문 기준이므로 본문이 그대로일 때만 씁니다.
+        breaks = message.breaks if text == message.text else ()
         mentions = find_menu_mentions(text)
 
         if mentions:
             current_batch: list[Order] = []
             for index, (start, end, alias, canonical) in enumerate(mentions):
                 next_start = (
-                    segment_start_for_mention(text, mentions, index + 1)
+                    segment_start_for_mention(text, mentions, index + 1, breaks)
                     if index + 1 < len(mentions) else len(text)
                 )
-                segment_start = segment_start_for_mention(text, mentions, index)
+                segment_start = segment_start_for_mention(
+                    text, mentions, index, breaks
+                )
                 suffix = text[end:next_start]
                 if index + 1 < len(mentions):
                     suffix = suffix.removesuffix("및")
@@ -535,7 +578,9 @@ def extract_orders(messages: list[Message]) -> list[Order]:
             continue
 
         # "제이슨이랑 같은 거", "나도 위와 동일" 처리
-        reference = re.search(r"(?:같은\s*거|똑같|동일|위와\s*같|위랑\s*같)", text)
+        reference = re.search(
+            r"(?:같은\s*(?:거|걸|것)|똑같|동일|위와\s*같|위랑\s*같)", text
+        )
         if reference:
             referenced_batch: list[Order] | None = None
 
@@ -561,10 +606,33 @@ def extract_orders(messages: list[Message]) -> list[Order]:
                     r"|샷\s*[-−.]?\d[\d.]*\s*(?:개|번)?\s*추가",
                     remove_valid_counts(re.sub(SHOT_COUNT, " ", text)), re.I,
                 )
+                # "같은 거 핫으로", "똑같이 라지로"처럼 온도/사이즈만 바꾼 참조 주문.
+                # 주문자 이름과 옵션 표현(노 아이스 등)은 온도/사이즈로 읽지 않습니다.
+                override_text = text
+                for past_user in sorted(orders_by_user, key=len, reverse=True):
+                    if past_user:
+                        override_text = override_text.replace(past_user, " ")
+                for _, pattern in OPTION_PATTERNS:
+                    override_text = re.sub(pattern, " ", override_text, flags=re.I)
+                size_override = extract_size(override_text)
+                if re.search(HOT_WORDS, override_text, re.I):
+                    temperature_override = "HOT"
+                elif re.search(ICE_WORDS, override_text, re.I):
+                    temperature_override = "ICE"
+                else:
+                    temperature_override = ""
                 copied_batch: list[Order] = []
 
                 for source_order in referenced_batch:
                     quantity = quantity_override if quantity_override > 0 else source_order.quantity
+                    temperature = source_order.temperature
+                    size = source_order.size
+                    if source_order.menu != "확인 필요":
+                        size = size_override or size
+                        if temperature_override and not is_always_iced(
+                            source_order.menu
+                        ):
+                            temperature = temperature_override
                     inherited_decaf = min(source_order.decaf_count, quantity)
                     options = ", ".join(
                         dict.fromkeys(
@@ -575,8 +643,8 @@ def extract_orders(messages: list[Message]) -> list[Order]:
                     copied = Order(
                         user=message.user,
                         menu=source_order.menu,
-                        temperature=source_order.temperature,
-                        size=source_order.size,
+                        temperature=temperature,
+                        size=size,
                         quantity=quantity,
                         options=options,
                         note=(
@@ -1026,7 +1094,10 @@ class OrderExtractorApp:
 
     def _write_csv(self, path: str) -> None:
         # utf-8-sig는 Excel에서 한글이 깨지는 것을 막아줍니다.
-        with open(path, "w", newline="", encoding="utf-8-sig") as csv_file:
+        # 짝 없는 서로게이트 한 글자 때문에 저장 전체가 실패하지 않게 합니다.
+        with open(
+            path, "w", newline="", encoding="utf-8-sig", errors="replace"
+        ) as csv_file:
             writer = csv.writer(csv_file)
             writer.writerow(
                 [
@@ -1086,8 +1157,24 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def make_console_output_safe() -> None:
+    """Windows에서 출력을 파일/파이프로 돌리면 cp949 등으로 인코딩됩니다.
+
+    그 코드페이지에 없는 글자(이모지 등)가 메뉴명에 있어도 죽지 않게 합니다.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(errors="replace")
+        except (OSError, ValueError):
+            pass
+
+
 def main() -> None:
     args = parse_args()
+    make_console_output_safe()
     if args.configure:
         updated_aliases = configure_menu_aliases_from_console()
         if updated_aliases is None:
