@@ -107,9 +107,19 @@ def save_menu_aliases(
     menu_aliases: dict[str, list[str]], path: Path | None = None
 ) -> None:
     config_path = path or CONFIG_PATH
+    # Validate the entire payload before opening an existing file for truncation.
+    payload = json.dumps(menu_aliases, ensure_ascii=False, indent=2) + "\n"
+    payload.encode("utf-8")
     with config_path.open("w", encoding="utf-8") as handle:
-        json.dump(menu_aliases, handle, ensure_ascii=False, indent=2)
-        handle.write("\n")
+        handle.write(payload)
+
+
+def editor_aliases(text: str, original: list[str] | None) -> list[str]:
+    # Joining JSON aliases for display loses the distinction between literal
+    # commas and separators. Only split when the field was actually edited.
+    if original and text == ", ".join(original):
+        return original.copy()
+    return [item.strip() for item in text.split(",") if item.strip()]
 
 
 def configure_menu_aliases_from_console() -> dict[str, list[str]] | None:
@@ -242,7 +252,11 @@ ALIAS_INDEX = build_alias_index()
 
 def parse_discord_text(text: str) -> list[Message]:
     """여러 형태의 Discord 복사 텍스트를 사용자와 본문으로 나눕니다."""
-    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    # Invisible characters (BOM, zero-width space, word joiner, NUL) carry no
+    # order information but would otherwise survive as an invisible review note.
+    text = re.sub("[\x00\ufeff\u200b\u2060]", "", text)
+    # Treat every Unicode line break as a message boundary, not only CR/LF.
+    lines = re.split("\r\n|[\r\n\x0b\x0c\x85\u2028\u2029]", text)
     messages: list[Message] = []
     current_user: str | None = None
     current_lines: list[str] = []
@@ -265,9 +279,12 @@ def parse_discord_text(text: str) -> list[Message]:
     # 제이슨 - 2026. 7. 16. 오후 3:20
     discord_header = re.compile(
         r"^\s*([^:]{1,50}?)\s*[—–-]\s*"
-        r"(?:(?:오늘|어제)\s*)?"
-        r"(?:(?:\d{4}[./-]\s*\d{1,2}[./-]\s*\d{1,2}[.]?\s*)?)"
-        r"(?:(?:오전|오후)\s*)?\d{1,2}:\d{2}(?::\d{2})?.*$"
+        r"(?:(?:오늘|어제|(?:today|yesterday)(?:\s+at)?)\s*)?"
+        r"(?:\d{4}[./-]\s*\d{1,2}[./-]\s*\d{1,2}[.]?\s*"
+        r"|\d{4}년\s*\d{1,2}월\s*\d{1,2}일\s*"
+        r"|\d{1,2}/\d{1,2}/\d{2,4},?\s*)?"
+        r"(?:(?:오전|오후)\s*)?\d{1,2}:\d{2}(?::\d{2})?.*$",
+        re.I,
     )
 
     for raw_line in lines:
@@ -290,16 +307,21 @@ def parse_discord_text(text: str) -> list[Message]:
         match = plain_colon.match(line)
         if match:
             possible_user = match.group(1).strip()
+            if (
+                possible_user.lower() in {"수량", "qty"}
+                and re.match(r"[-−]?\.?\d", match.group(2))
+            ):
+                if current_user or current_lines:
+                    current_lines.append(line)
+                    continue
+                if messages:
+                    messages[-1].text += " " + line
+                    continue
             # URL이나 단독 시각을 사용자명으로 오인하는 경우를 방지합니다.
             if (
                 not re.match(r"^(?:https?|ftp)$", possible_user, re.I)
                 and not possible_user.isdigit()
-                and not re.fullmatch(r"(?:오전|오후)\s*\d{1,2}:\d{2}(?::\d{2})?", line)
-                and not (
-                    (current_user or current_lines)
-                    and possible_user.lower() in {"수량", "qty"}
-                    and re.match(r"[-−.]?\d", match.group(2))
-                )
+                and not re.match(r"(?:오전|오후)\s*\d{1,2}:\d{2}(?::\d{2})?(?=\s|$)", line)
                 and not re.search(r"\s(?:수량|qty)$", possible_user, re.I)
             ):
                 flush()
@@ -346,6 +368,9 @@ DECAF_END = (
 )
 DECAF_NUMBER = rf"(?:디카페인|decaf)\s*({NUMBER}){DECAF_END}"
 DECAF_COUNT_TOKEN = rf"(?:디카페인|decaf)\s*[-−]?(?:\d*\.)?\d+{DECAF_END}"
+
+
+REFERENCE = r"(?:같은\s*거|똑같|동일|위와\s*같|위랑\s*같)"
 
 
 def count_value(token: str) -> int:
@@ -410,7 +435,7 @@ def extract_options(text: str, decaf_count: int = 0) -> str:
             found.append(label)
 
     match = re.search(SHOT_COUNT, text)
-    if match:
+    if match and count_value(match.group(1)):
         found = [item for item in found if item != "샷 추가"]
         found.append(f"샷 {count_value(match.group(1))}개 추가")
 
@@ -422,7 +447,7 @@ def remove_valid_counts(text: str) -> str:
     def replace(match: re.Match) -> str:
         return " " if count_value(match.group(1)) else match.group()
 
-    for pattern in (DECAF_NUMBER, LABELED_COUNT, DRINK_COUNT):
+    for pattern in (SHOT_COUNT, DECAF_NUMBER, LABELED_COUNT, DRINK_COUNT):
         text = re.sub(pattern, replace, text, flags=re.I)
     return text
 
@@ -435,7 +460,6 @@ def clean_note(segment: str, alias: str) -> str:
         cleaned = re.sub(pattern, " ", cleaned, flags=re.I)
 
     cleaned = re.sub(PARTIAL_SHOT, " ", cleaned)
-    cleaned = re.sub(SHOT_COUNT, " ", cleaned)
     cleaned = remove_valid_counts(cleaned)
     for _, pattern in OPTION_PATTERNS:
         cleaned = re.sub(pattern, " ", cleaned, flags=re.I)
@@ -449,7 +473,8 @@ def clean_note(segment: str, alias: str) -> str:
         " ",
         cleaned,
     )
-    cleaned = re.sub(r"[\s,;/+·]+", " ", cleaned).strip(" .")
+    cleaned = re.sub(r"[\s,;/+·]+", " ", cleaned).rstrip(" .")
+    cleaned = re.sub(r"^(?: |\.(?!\d))+", "", cleaned)
     cleaned = re.sub(r"^-(?!\d)|-$", "", cleaned).strip()
     return cleaned
 
@@ -506,6 +531,30 @@ def extract_orders(messages: list[Message]) -> list[Order]:
 
     for message in messages:
         text = message.text.strip()
+        reference = re.search(REFERENCE, text)
+        referenced_batch = None
+        if reference:
+            # A display name can itself contain a menu alias or a quantity.
+            # The keyword itself ("동일") must not be read as a display name ("동").
+            keyword_spans = [found.span() for found in re.finditer(REFERENCE, text)]
+            for name in sorted(reversed(last_batch_by_user), key=len, reverse=True):
+                if name == message.user or not any(
+                    not any(
+                        start <= found.start() and found.end() <= end
+                        for start, end in keyword_spans
+                    )
+                    for found in re.finditer(re.escape(name), text)
+                ):
+                    continue
+                if referenced_batch is None:
+                    referenced_batch = last_batch_by_user[name]
+                match = re.search(
+                    rf"(?<!\w){re.escape(name)}(?:이?랑|와|과)\s*$", text[:reference.start()]
+                )
+                if match:
+                    referenced_batch = last_batch_by_user[name]
+                    text = text[:match.start()] + " " + text[match.end():]
+                    break
         mentions = find_menu_mentions(text)
 
         if mentions:
@@ -535,20 +584,7 @@ def extract_orders(messages: list[Message]) -> list[Order]:
             continue
 
         # "제이슨이랑 같은 거", "나도 위와 동일" 처리
-        reference = re.search(r"(?:같은\s*거|똑같|동일|위와\s*같|위랑\s*같)", text)
         if reference:
-            referenced_batch: list[Order] | None = None
-
-            # 본문에 과거 주문자 이름이 명시되어 있으면 그 사람의 마지막 주문을 우선합니다.
-            for past_user in sorted(reversed(orders_by_user), key=len, reverse=True):
-                if (
-                    past_user != message.user
-                    and past_user in text
-                    and last_batch_by_user.get(past_user)
-                ):
-                    referenced_batch = last_batch_by_user[past_user]
-                    break
-
             if not referenced_batch:
                 referenced_batch = previous_batch
 
@@ -559,7 +595,7 @@ def extract_orders(messages: list[Message]) -> list[Order]:
                 invalid_count = re.search(
                     rf"\d\s*{UNIT}|(?:수량|qty)\s*[:=]?\s*[-−.\d]|{DECAF_COUNT_TOKEN}"
                     r"|샷\s*[-−.]?\d[\d.]*\s*(?:개|번)?\s*추가",
-                    remove_valid_counts(re.sub(SHOT_COUNT, " ", text)), re.I,
+                    remove_valid_counts(text), re.I,
                 )
                 copied_batch: list[Order] = []
 
@@ -947,8 +983,10 @@ class OrderExtractorApp:
         scrollbar.pack(side="right", fill="y")
         tree.configure(yscrollcommand=scrollbar.set)
 
+        original_aliases = {}
         for canonical, aliases in MENU_ALIASES.items():
-            tree.insert("", "end", values=(canonical, ", ".join(aliases)))
+            item_id = tree.insert("", "end", values=(canonical, ", ".join(aliases)))
+            original_aliases[item_id] = aliases
 
         def edit_selected_cell(event: tk.Event | None = None) -> None:
             if not tree.selection():
@@ -981,20 +1019,18 @@ class OrderExtractorApp:
                     alias_text = tree.item(item_id, "values")[1].strip()
                     if not menu_name:
                         continue
-                    aliases = [
-                        alias.strip()
-                        for alias in alias_text.split(",")
-                        if alias.strip()
-                    ]
+                    aliases = editor_aliases(alias_text, original_aliases.get(item_id))
                     if aliases:
                         updated[menu_name] = aliases
                 save_menu_aliases(updated)
                 reload_menu_aliases()
-                self.status_var.set("메뉴/별칭 설정을 저장했습니다.")
-            except Exception:
+            except Exception as exc:
+                # Keep the editor open so the edits are not lost and can be retried.
                 self.status_var.set("설정 저장 중 오류가 발생했습니다.")
-            finally:
-                window.destroy()
+                messagebox.showerror("설정 저장 실패", str(exc), parent=window)
+                return
+            self.status_var.set("메뉴/별칭 설정을 저장했습니다.")
+            window.destroy()
 
         button_frame = ttk.Frame(window)
         button_frame.pack(fill="x", padx=12, pady=(0, 12))
@@ -1008,12 +1044,16 @@ class OrderExtractorApp:
             messagebox.showinfo("저장할 내용 없음", "먼저 주문을 분석해 주세요.")
             return
 
-        path = filedialog.asksaveasfilename(
-            title="주문 CSV 저장",
-            defaultextension=".csv",
-            filetypes=[("CSV 파일", "*.csv"), ("모든 파일", "*.*")],
-            initialfile="drink_orders.csv",
-        )
+        try:
+            path = filedialog.asksaveasfilename(
+                title="주문 CSV 저장",
+                defaultextension=".csv",
+                filetypes=[("CSV 파일", "*.csv"), ("모든 파일", "*.*")],
+                initialfile="drink_orders.csv",
+            )
+        except tk.TclError as exc:
+            messagebox.showerror("CSV 저장 실패", str(exc))
+            return
         if not path:
             return
 
@@ -1089,7 +1129,12 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     if args.configure:
-        updated_aliases = configure_menu_aliases_from_console()
+        try:
+            updated_aliases = configure_menu_aliases_from_console()
+        except (OSError, UnicodeError) as exc:
+            # e.g. read-only or locked menu_aliases.json, undecodable piped input
+            print(f"설정을 저장하지 못했습니다: {exc}")
+            raise SystemExit(1) from exc
         if updated_aliases is None:
             return
         reload_menu_aliases()

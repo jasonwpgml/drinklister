@@ -13,6 +13,7 @@ import streamlit as st
 
 from drinklister import (
     MENU_ALIASES,
+    editor_aliases,
     extract_orders,
     is_unconfirmed_order,
     load_menu_aliases,
@@ -30,6 +31,13 @@ DEFAULT_SAMPLE = """[오후 3:20] 제이슨: 아아 라지 2잔, 하나는 샷�
 수진: 제이슨이랑 똑같이 1잔
 영희: 바닐라라떼 톨 1잔, 아메리카노 핫 2잔 디카페인"""
 
+def menu_editor_rows() -> list[dict[str, Any]]:
+    return [
+        {"menu": menu, "aliases": ", ".join(aliases), "original": aliases}
+        for menu, aliases in load_menu_aliases().items()
+    ]
+
+
 if "input_text" not in st.session_state:
     st.session_state.input_text = DEFAULT_SAMPLE
 if "orders" not in st.session_state:
@@ -41,11 +49,7 @@ if "summary" not in st.session_state:
 if "menu_editor_version" not in st.session_state:
     st.session_state.menu_editor_version = 0
 if "menu_editor_rows" not in st.session_state:
-    alias_data = load_menu_aliases()
-    st.session_state.menu_editor_rows = [
-        {"menu": canonical, "aliases": ", ".join(aliases)}
-        for canonical, aliases in alias_data.items()
-    ]
+    st.session_state.menu_editor_rows = menu_editor_rows()
 
 
 def clear_input() -> None:
@@ -158,7 +162,7 @@ with st.expander("2. 메뉴 별칭 설정", expanded=False):
                 label_visibility="collapsed",
                 help="여러 별칭은 쉼표로 구분하세요.",
             )
-        rows[index] = {"menu": menu_name, "aliases": alias_text}
+        rows[index] = {**row, "menu": menu_name, "aliases": alias_text}
 
     st.session_state.menu_editor_rows = rows
 
@@ -169,19 +173,13 @@ with st.expander("2. 메뉴 별칭 설정", expanded=False):
                 menu_name = row.get("menu", "").strip()
                 if not menu_name:
                     continue
-                aliases = [
-                    item.strip()
-                    for item in str(row.get("aliases", "")).split(",")
-                    if item.strip()
-                ]
+                aliases = editor_aliases(str(row.get("aliases", "")), row.get("original"))
                 if aliases:
                     edited_aliases[menu_name] = aliases
+                    row["original"] = aliases
             save_menu_aliases(edited_aliases)
             reload_menu_aliases()
-            st.session_state.menu_editor_rows = [
-                {"menu": menu, "aliases": ", ".join(aliases)}
-                for menu, aliases in load_menu_aliases().items()
-            ]
+            st.session_state.menu_editor_rows = menu_editor_rows()
             # Removed rows can shift a different menu into an existing widget key.
             if st.session_state.menu_editor_rows != rows:
                 st.session_state.menu_editor_version += 1
